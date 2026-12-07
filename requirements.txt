@@ -3,3 +3,7 @@ pandas
 numpy
 requests
 google-genai
+reportlab
+matplotlib
+openpyxl
+pdfplumber
