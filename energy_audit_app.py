@@ -836,6 +836,62 @@ def extend(res, df, p):
     return res
 
 
+
+def forecast_usage(u, horizon=3):
+    """Conservative short-horizon forecast from monthly history; never forecast from one month."""
+    if u is None or len(u) < 3 or not {"month", "units"}.issubset(u.columns):
+        return {"status": "insufficient", "message": "At least 3 months of usage data are required for a short-term forecast.",
+                "rows": [], "method": "Not available"}
+    d = u.copy()
+    d["period"] = pd.PeriodIndex(d["month"].astype(str), freq="M")
+    d["units"] = pd.to_numeric(d["units"], errors="coerce")
+    d = d.dropna(subset=["period", "units"]).sort_values("period")
+    d = d.drop_duplicates("period", keep="last").tail(12)
+    if len(d) < 3:
+        return {"status": "insufficient", "message": "At least 3 valid monthly observations are required.",
+                "rows": [], "method": "Not available"}
+
+    # Fit a simple linear trend to recent monthly usage. Forecast is a planning estimate,
+    # not a weather-, occupancy-, production-, or tariff-adjusted prediction.
+    x = np.arange(len(d), dtype=float)
+    y = d["units"].to_numpy(dtype=float)
+    slope, intercept = np.polyfit(x, y, 1)
+    residual = y - (slope * x + intercept)
+    rmse = float(np.sqrt(np.mean(residual ** 2)))
+    cv = float(np.std(y, ddof=1) / np.mean(y)) if np.mean(y) > 0 and len(y) > 1 else 0.0
+
+    # Derive a stable recent unit cost from actual billed months, when available.
+    cost_per_unit = None
+    if "cost" in d.columns:
+        costs = pd.to_numeric(d["cost"], errors="coerce")
+        rates = (costs / d["units"]).replace([np.inf, -np.inf], np.nan)
+        rates = rates[(rates > 0) & rates.notna()]
+        if len(rates):
+            cost_per_unit = float(rates.tail(6).median())
+
+    rows = []
+    last_period = d["period"].iloc[-1]
+    for step in range(1, horizon + 1):
+        pred_units = max(0.0, float(intercept + slope * (len(d) - 1 + step)))
+        pred_cost = pred_units * cost_per_unit if cost_per_unit is not None else None
+        rows.append({
+            "month": str(last_period + step),
+            "units": pred_units,
+            "cost": pred_cost,
+            "low_units": max(0.0, pred_units - 1.96 * rmse),
+            "high_units": max(0.0, pred_units + 1.96 * rmse),
+        })
+
+    return {
+        "status": "available",
+        "message": "Short-term trend projection based on recent monthly history. Actual results may differ with weather, occupancy, production, operating hours and tariff changes.",
+        "rows": rows,
+        "method": f"Linear trend using {len(d)} recent months; typical in-sample error (RMSE) {rmse:,.0f} units/month.",
+        "cost_basis": f"Median recent billed cost per unit ({cost_per_unit:.4f})" if cost_per_unit is not None else "Cost forecast unavailable: no valid monthly bill costs.",
+        "volatility": cv,
+    }
+
+
 def build_xlsx(res, ctx):
     u = res["usage"]
     cols = [c for c in ("month", "units", "kwh", "kvah", "cost", "rate", "max_demand_kva", "contracted_kva",
@@ -855,6 +911,9 @@ def build_xlsx(res, ctx):
             b = res["breakdown"].copy()
             b["item"] = b["item"].map(LABEL)
             b.to_excel(xw, sheet_name="Cost breakdown", index=False)
+        fc = res.get("forecast", {})
+        if fc.get("rows"):
+            pd.DataFrame(fc["rows"]).to_excel(xw, sheet_name="Forecast", index=False)
     return out.getvalue()
 
 
@@ -895,6 +954,20 @@ def build_summary(res, ctx):
              f"{cov['n_priced']} of them with a bill amount), {ctx['client']} spent {cur} {t['spend']:,.0f}"
              f"{net_note} on {t['units']:,.0f} {unit} in the {cov['n_priced']} month(s) with a bill amount, "
              f"an average of {cur} {t['rate']:.2f} per {unit}.")
+    fc = res.get("forecast", {})
+    S += [Paragraph("Forward outlook: next three months", h2)]
+    if fc.get("rows"):
+        frows = [[Paragraph(h, cellb) for h in ("Month", f"Forecast {unit}", "Indicative bill cost", "Usage range")]]
+        for fr in fc["rows"]:
+            cost_text = f"{cur} {fr['cost']:,.0f}" if fr.get("cost") is not None else "Not available"
+            range_text = f"{fr['low_units']:,.0f}–{fr['high_units']:,.0f}"
+            frows.append([P(fr["month"], cell), P(f"{fr['units']:,.0f}", cell),
+                          P(cost_text, cell), P(range_text, cell)])
+        S += [table(frows, [3.0*cm, 4.0*cm, 4.2*cm, 5.0*cm]),
+              P(fc.get("message", "") + " " + fc.get("method", "") + " " + fc.get("cost_basis", ""), small)]
+    else:
+        S += [P(fc.get("message", "At least 3 months of usage data are required. No forecast has been generated."), small)]
+
     bd = res["breakdown"]
     if bd is not None and len(bd) and bd["amount"].sum() > 0:
         top = bd.sort_values("amount", ascending=False).iloc[0]
@@ -1183,42 +1256,33 @@ def build_pdf(res, ctx, summary, params):
             S += [Paragraph(title, ParagraphStyle("h3", parent=body, fontName="Helvetica-Bold", spaceBefore=4))]
             S += [Paragraph("&bull; " + escape(x), body) for x in items]
 
-    rec_head = Paragraph("Recommendations (ranked by estimated saving)", h2)
+    rec_head = Paragraph("Recommendations and action plan", h2)
     if A:
-        rows = [[Paragraph(h, cellb) for h in ("#", "Action", "Why", "Estimated saving", "Cost", "Payback",
-                                                "Effort", "Evidence")]]
+        S += [rec_head, P("Actions are separated into quantified opportunities and screening actions. No saving is claimed where the bill data do not support a defensible calculation.", small)]
         for i, a in enumerate(A, 1):
-            c = costs.get(a["title"]) or a.get("cost") or 0
-            rows.append([P(i, cell), P(a["title"], cell), P(a["why"], cell), P(fmt_saving(a, cur), cell),
-                         P(f"{cur} {c:,.0f}" if c > 0 else "Not assessed", cell),
-                         P(payback_text(a, c) if c > 0 else "Not assessed", cell),
-                         P(a["effort"], cell), P(evidence_label(a), cell)])
-        S += [KeepTogether([rec_head, table(rows, [0.7 * cm, 2.4 * cm, 3.7 * cm, 2.8 * cm, 1.7 * cm, 1.7 * cm, 1.4 * cm, 2.6 * cm])])]
-        S += [P("Cost is the implementation estimate entered by the preparer. 'Not assessed' means an "
-                "implementation quotation is required. Payback is shown only where a cost and a defined annual "
-                "saving exist.", small),
-              P("Evidence: Bill-confirmed = read from a bill or calculated from clearly identified bill fields. "
-                "Indicative estimate = uses assumed inputs such as typical load shares, assumed shifts or "
-                "extrapolation from limited data. Requires validation = cannot be confirmed without further "
-                "records, measurements or tariff interpretation.", small)]
-        inv = [(a, costs.get(a["title"]) or a.get("cost") or 0) for a in A]
-        inv = [(a, c) for a, c in inv if c > 0 and a["kind"] == "annual" and a["hi"]]
-        if inv:
-            tc = sum(c for _, c in inv)
-            lo_s, hi_s = sum(a["lo"] or 0 for a, _ in inv), sum(a["hi"] for a, _ in inv)
-            sv = f"{cur} {hi_s:,.0f}" if abs(hi_s - lo_s) < 1 else f"{cur} {lo_s:,.0f} to {hi_s:,.0f}"
-            pb = f"{tc / hi_s * 12:.0f} months" if abs(hi_s - lo_s) < 1 or lo_s < 1 else \
-                f"{tc / hi_s * 12:.0f} to {tc / lo_s * 12:.0f} months"
-            it = [[Paragraph(h, cellb) for h in ("Investment summary (actions with a cost entered)", "")],
-                  [P("Total estimated investment", cell), P(f"{cur} {tc:,.0f}", cell)],
-                  [P("Combined annual saving (estimate)", cell), P(sv, cell)],
-                  [P("Combined simple payback", cell), P(pb, cell)]]
-            S += [Spacer(1, 6), table(it, [10 * cm, 7 * cm]),
-                  P("Savings from different actions can overlap (for example solar and equipment measures "
-                    "both reduce kWh), so the combined figure is an upper estimate.", small)]
+            saving = fmt_saving(a, cur)
+            if a.get("kind") == "none" or (a.get("lo") is None and a.get("hi") is None):
+                impact = "Not quantified — additional tariff, interval or site information is required."
+            else:
+                impact = "Indicative annual saving: " + saving
+            cost_value = costs.get(a["title"]) or a.get("cost") or 0
+            block = [
+                Paragraph(f"{i}. {escape(a['title'])}  <font color='#24577A'>[{escape(a.get('priority', 'Assess'))}]</font>",
+                          ParagraphStyle("rec_title", parent=body, fontName="Helvetica-Bold", spaceBefore=7, spaceAfter=3)),
+                P("<b>Why it matters:</b> " + escape(a.get("why", ""))),
+                P("<b>Recommended action:</b> " + escape(a.get("action", a.get("detail", "")))),
+                P("<b>Expected impact:</b> " + escape(impact)),
+                P("<b>Evidence:</b> " + escape(a.get("tag", "Requires validation")) +
+                  " · <b>Effort:</b> " + escape(str(a.get("effort", "To assess")))),
+                P("<b>Information needed:</b> " + escape(a.get("data_needed", a.get("note", "Further records required.")))),
+            ]
+            if cost_value > 0:
+                block.append(P(f"<b>Implementation cost entered:</b> {cur} {cost_value:,.0f} · <b>Payback:</b> " +
+                               escape(payback_text(a, cost_value) if a.get("kind") == "annual" else "Not calculated")))
+            S.append(KeepTogether(block))
+        S += [Spacer(1, 4), P("Savings are not additive unless independently checked for overlap. Screening actions are not savings forecasts.", small)]
     else:
-        S += [rec_head, P("No action stands out from the data supplied.")]
-
+        S += [rec_head, P("No actions were generated. Treat this as a review limitation and investigate the data and tariff before concluding that no opportunities exist.")]
 
     gaps = []
     if cov["n_dem_exact"] < 12:
@@ -1592,6 +1656,7 @@ def show_audit(df):
         return
     res = extend(res, df, params)
     res = add_recommendations(res, df, params)
+    res["forecast"] = forecast_usage(res["usage"], horizon=3)
     res["_df"] = df
     params = {**params, **{k: res["params"][k] for k in ("energy_rate", "demand_rate", "min_pct", "rebate_rate")}}
     for w in res["warnings"]:
@@ -1609,6 +1674,18 @@ def show_audit(df):
 
     st.subheader(f"Monthly usage ({unit})")
     st.bar_chart(u.set_index("month")["units"])
+    fc = res.get("forecast", {})
+    st.subheader("Predictions: next 3 months")
+    st.caption("Planning estimates from historical usage, not guaranteed outcomes. They do not automatically account for weather, occupancy, production changes or tariff revisions.")
+    if fc.get("rows"):
+        fdf = pd.DataFrame(fc["rows"]).rename(columns={
+            "month": "Month", "units": f"Forecast {unit}", "cost": f"Indicative bill ({MKT['currency']})",
+            "low_units": "Lower usage range", "high_units": "Upper usage range"
+        })
+        st.dataframe(fdf, use_container_width=True, hide_index=True)
+        st.caption(fc.get("method", "") + " " + fc.get("cost_basis", ""))
+    else:
+        st.info(fc.get("message", "At least 3 months of usage data are required for predictions."))
     if res["price_ok"]:
         st.subheader(f"Cost per {unit}")
         st.line_chart(u.set_index("month")["rate"])
@@ -1628,6 +1705,23 @@ def show_audit(df):
     for tag, text in res["findings"]:
         mark = "✅ Confirmed" if tag == OK else "⚠️ Verify"
         st.write(f"**{mark}:** {text}")
+
+    st.divider()
+    st.subheader("Recommendations and action plan")
+    st.caption("Savings are shown only where the bill data and stated assumptions support a calculation. Screening actions are deliberately not assigned invented savings.")
+    if res["actions"]:
+        for idx, action in enumerate(res["actions"], 1):
+            with st.container(border=True):
+                st.markdown(f"**{idx}. {action['title']}** · *{action.get('priority', 'Assess')}*")
+                st.write(action.get("why", ""))
+                st.markdown("**What to do:** " + action.get("action", action.get("detail", "")))
+                st.caption("Evidence: " + action.get("tag", "Requires validation") +
+                           " · Expected impact: " + action.get("expected_impact", "Not quantified"))
+                st.caption("Information needed: " + action.get("data_needed", action.get("note", "Further records required.")))
+                if action.get("kind") == "annual" and (action.get("lo") is not None or action.get("hi") is not None):
+                    st.write("**Indicative annual saving:** " + fmt_saving(action, MKT["currency"]))
+    else:
+        st.warning("No recommendations were generated. Treat this as a review limitation, not proof that no opportunities exist.")
 
     st.divider()
     cur_label = re.sub(r"\d", "", currency).strip() or MKT["currency"]
