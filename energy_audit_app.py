@@ -938,7 +938,7 @@ def polish_summary(client, base, actions_text):
               "new numbers, do not promise savings, keep the word 'estimates' where it appears.\n\n"
               + base + "\n\nActions:\n" + actions_text)
     r = client.messages.create(
-        model=ANTHROPIC_MODEL, max_tokens=700, temperature=0.1,
+        model=ANTHROPIC_MODEL, max_tokens=700,
         messages=[{"role": "user", "content": prompt}],
     )
     out = "\n".join(block.text for block in r.content if getattr(block, "type", None) == "text").strip()
@@ -1464,7 +1464,7 @@ def _claude_json(client, name, data, prompt):
         source = {"type": "image", "source": {"type": "base64", "media_type": mime,
                                                  "data": base64.b64encode(data).decode("ascii")}}
     response = client.messages.create(
-        model=ANTHROPIC_MODEL, max_tokens=4000, temperature=0,
+        model=ANTHROPIC_MODEL, max_tokens=4000,
         system="Extract electricity-bill data carefully. Return only valid JSON, with no markdown fences. Use null for unknown fields; never infer missing values.",
         messages=[{"role": "user", "content": [source, {"type": "text", "text": prompt}]}],
     )
@@ -1706,7 +1706,7 @@ def show_audit(df):
             try:
                 ai_spend()
                 with st.spinner("Writing report..."):
-                    r = client.messages.create(model=ANTHROPIC_MODEL, max_tokens=1200, temperature=0.2,
+                    r = client.messages.create(model=ANTHROPIC_MODEL, max_tokens=1200,
                                                messages=[{"role": "user", "content": prompt}])
                 st.write(_claude_text(r))
             except Exception as e:
@@ -1760,7 +1760,7 @@ def render_chat():
         with st.spinner("Claude is checking your audit..."):
             for _ in range(6):
                 response = client.messages.create(
-                    model=ANTHROPIC_MODEL, max_tokens=1800, temperature=0.2,
+                    model=ANTHROPIC_MODEL, max_tokens=1800,
                     system=get_system_prompt(MKT["name"]), tools=api_tools, messages=messages)
                 messages.append({"role": "assistant", "content": response.content})
                 calls = [b for b in response.content if getattr(b, "type", None) == "tool_use"]
@@ -1914,3 +1914,4 @@ with tab3:
 with save_slot:
     st.download_button("Download my entries", pack_entries(st.session_state),
                        f"my_entries_{date.today():%Y%m%d}.json", "application/json")
+Displaying energy_audit_app_anthropic_fixed(1).py.
