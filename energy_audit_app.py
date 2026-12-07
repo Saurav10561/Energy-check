@@ -954,20 +954,6 @@ def build_summary(res, ctx):
              f"{cov['n_priced']} of them with a bill amount), {ctx['client']} spent {cur} {t['spend']:,.0f}"
              f"{net_note} on {t['units']:,.0f} {unit} in the {cov['n_priced']} month(s) with a bill amount, "
              f"an average of {cur} {t['rate']:.2f} per {unit}.")
-    fc = res.get("forecast", {})
-    S += [Paragraph("Forward outlook: next three months", h2)]
-    if fc.get("rows"):
-        frows = [[Paragraph(h, cellb) for h in ("Month", f"Forecast {unit}", "Indicative bill cost", "Usage range")]]
-        for fr in fc["rows"]:
-            cost_text = f"{cur} {fr['cost']:,.0f}" if fr.get("cost") is not None else "Not available"
-            range_text = f"{fr['low_units']:,.0f}–{fr['high_units']:,.0f}"
-            frows.append([P(fr["month"], cell), P(f"{fr['units']:,.0f}", cell),
-                          P(cost_text, cell), P(range_text, cell)])
-        S += [table(frows, [3.0*cm, 4.0*cm, 4.2*cm, 5.0*cm]),
-              P(fc.get("message", "") + " " + fc.get("method", "") + " " + fc.get("cost_basis", ""), small)]
-    else:
-        S += [P(fc.get("message", "At least 3 months of usage data are required. No forecast has been generated."), small)]
-
     bd = res["breakdown"]
     if bd is not None and len(bd) and bd["amount"].sum() > 0:
         top = bd.sort_values("amount", ascending=False).iloc[0]
@@ -1232,6 +1218,20 @@ def build_pdf(res, ctx, summary, params):
     if "profile" in imgs:
         S += [KeepTogether([Spacer(1, 6), P("On-site logger: average kW by hour of day", small),
                             pic(imgs["profile"])])]
+
+    fc = res.get("forecast", {})
+    S += [Paragraph("Forward outlook: next three months", h2)]
+    if fc.get("rows"):
+        frows = [[Paragraph(h, cellb) for h in ("Month", f"Forecast {unit}", "Indicative bill cost", "Usage range")]]
+        for fr in fc["rows"]:
+            cost_text = f"{cur} {fr['cost']:,.0f}" if fr.get("cost") is not None else "Not available"
+            range_text = f"{fr['low_units']:,.0f}–{fr['high_units']:,.0f}"
+            frows.append([P(fr["month"], cell), P(f"{fr['units']:,.0f}", cell),
+                          P(cost_text, cell), P(range_text, cell)])
+        S += [table(frows, [3.0*cm, 4.0*cm, 4.2*cm, 5.0*cm]),
+              P(fc.get("message", "") + " " + fc.get("method", "") + " " + fc.get("cost_basis", ""), small)]
+    else:
+        S += [P(fc.get("message", "At least 3 months of usage data are required. No forecast has been generated."), small)]
 
     bd = res["breakdown"]
     if bd is not None and len(bd) and bd["amount"].sum() > 0:
