@@ -634,7 +634,9 @@ def add_recommendations(res, df, p):
     def add(title, why, effort, kind, lo, hi, note, cost, detail, caution, tag="CHECK", basis="bill"):
         from_app = "Confirmed from bill" if tag == "OK" else "Needs verification"
         A.append(dict(title=title, why=why, tag=from_app, effort=effort, kind=kind, lo=lo, hi=hi,
-                      note=note, cost=cost, basis=basis, detail=(detail + (" " + caution if caution else "")).strip()))
+                      note=note, cost=cost, basis=basis, detail=(detail + (" " + caution if caution else "")).strip(),
+                      priority="Assess", action=title, data_needed="Confirm the relevant site records and current utility tariff.",
+                      expected_impact="Potential cost or energy improvement; not quantified from the available bill data."))
 
     A[:] = [a for a in A if not a["title"].startswith("Evaluate a ")]       # replaced by the solar action below
     if unit == "kVAh":      # the kVAh action below replaces it; on a kWh bill the action is kept and valued instead
@@ -651,5 +653,46 @@ def add_recommendations(res, df, p):
     if "grid_support_charge" in df.columns and df["grid_support_charge"].fillna(0).abs().sum() > 0:
         res["assumptions"].append("The grid support charge on the bill is not included in the value of a saved unit, "
                                   "because the bill does not say what it is charged on.")
-    A.sort(key=lambda a: (ORDER[a["kind"]], -(a["hi"] or 0)))
+
+    # A bill review must still give the customer useful next actions when the available
+    # data are too thin to calculate savings. These are screening actions, not savings claims.
+    def screening(title, why, action, data_needed, priority="Near-term"):
+        if not any(x.get("title") == title for x in A):
+            A.append(dict(title=title, why=why, tag="Requires validation", effort="Low",
+                          kind="none", lo=None, hi=None, note="No savings claimed; quantify only after the stated checks.",
+                          cost=None, basis="bill_screening", detail=action,
+                          priority=priority, action=action, data_needed=data_needed,
+                          expected_impact="May identify a lower-cost tariff, avoidable demand charges or an operational opportunity; no saving is assumed."))
+
+    # Identify charge evidence without assuming that a supplier choice or tariff change is available.
+    energy_charge = float(df.get("energy_charge", pd.Series(dtype=float)).fillna(0).sum()) if "energy_charge" in df else 0.0
+    demand_charge = float(df.get("demand_charge", pd.Series(dtype=float)).fillna(0).sum()) if "demand_charge" in df else 0.0
+    wheeling_charge = float(df.get("wheeling_charge", pd.Series(dtype=float)).fillna(0).sum()) if "wheeling_charge" in df else 0.0
+    demand_readings = df.get("max_demand_kva", pd.Series(dtype=float)).dropna()
+    usage_months = int(df.get("kwh", pd.Series(dtype=float)).notna().sum()) if "kwh" in df else 0
+
+    if energy_charge > 0 or wheeling_charge > 0:
+        screening(
+            "Benchmark the supply and delivery rate against the applicable tariff",
+            "Energy/supply and delivery-related charges are material bill components. The bill alone does not establish whether this account can choose a different supplier or rate, or whether the current rate is competitive.",
+            "Obtain the complete utility tariff and, where customer choice is available, compare the current all-in supply price and contract terms with eligible alternatives. Include delivery charges, riders, taxes, contract duration and exit fees; do not compare headline energy rates alone.",
+            "Current utility tariff, supplier contract, service territory, rate class, interval usage and at least 12 months of bills.",
+            "Near-term")
+
+    if demand_charge > 0 or len(demand_readings):
+        screening(
+            "Investigate the monthly demand peak using interval data",
+            "The supplied bill includes demand-related charges or a recorded maximum-demand value. A monthly bill cannot show which equipment caused the peak or whether the peak can be reduced economically.",
+            "Obtain 15-minute (or the utility's actual billing interval) data for at least 30 days. Identify the billing peak, list the loads operating in that interval, and test staggered starts or controllable loads. Check the tariff's demand window, ratchet and minimum billing demand before estimating savings.",
+            "Green Button/utility interval export, demand-charge tariff, equipment schedule and operating hours.",
+            "Near-term")
+
+    screening(
+        "Build a 12-month energy and cost baseline",
+        f"Only {usage_months} month(s) of kWh data are currently available. A single month cannot establish seasonality, a reliable annual baseline or persistent operating patterns.",
+        "Collect 12 consecutive bills and reconcile each month's kWh, billed demand, current charges, credits and tariff changes. Then compare weather/production/occupancy changes before attributing variation to efficiency.",
+        "12 months of original bills; floor area and operating schedule where relevant; production data for industrial sites.",
+        "Immediate")
+
+    A.sort(key=lambda a: (ORDER.get(a["kind"], 3), -(a["hi"] or 0), a.get("priority", "")))
     return res
