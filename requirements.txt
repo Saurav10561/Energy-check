@@ -2,8 +2,10 @@ streamlit
 pandas
 numpy
 requests
-google-genai
+Pillow
 reportlab
 matplotlib
 openpyxl
 pdfplumber
+reportlab
+anthropic>=0.49.0
