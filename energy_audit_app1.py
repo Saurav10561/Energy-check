@@ -1,4 +1,5 @@
 import io
+import os
 import json
 import re
 from datetime import date
@@ -936,8 +937,11 @@ def polish_summary(client, base, actions_text):
               "plain sentences. Use ONLY facts and numbers present in the text below. Do not add "
               "new numbers, do not promise savings, keep the word 'estimates' where it appears.\n\n"
               + base + "\n\nActions:\n" + actions_text)
-    r = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-    out = (r.text or "").strip()
+    r = client.messages.create(
+        model=ANTHROPIC_MODEL, max_tokens=700, temperature=0.1,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    out = "\n".join(block.text for block in r.content if getattr(block, "type", None) == "text").strip()
     if out and numbers_in(out) <= numbers_in(base + " " + actions_text):
         return out
     return base
@@ -1303,11 +1307,15 @@ DISCLAIMER = MK.disclaimer(MK.INDIA)   # India wording; reports use the selected
 
 
 # ------------------------------- the app ---------------------------------
-GEMINI_MODEL = "gemini-3.5-flash"   # change here if the model name or quota changes
+# Anthropic / Claude configuration. Override the model via ANTHROPIC_MODEL in hosting secrets.
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
 
+import os
+import base64
+import inspect
+import typing
 import streamlit as st
-from google import genai
-from google.genai import types
+import anthropic
 
 st.set_page_config(page_title="Energy Audit Dashboard", layout="wide")
 st.title("Energy Audit Dashboard")
@@ -1317,9 +1325,9 @@ st.session_state.setdefault("gen", 0)
 
 def _secret(name, default=None):
     try:
-        return st.secrets[name]
+        return st.secrets.get(name, os.getenv(name, default))
     except Exception:
-        return default
+        return os.getenv(name, default)
 
 
 @st.cache_resource
@@ -1376,7 +1384,7 @@ def ai_left():
 
 
 def ai_spend():
-    """Call right before each real Gemini request. Raises AICapReached when today's allowance is used up."""
+    """Call right before each real Claude request. Raises AICapReached when today's allowance is used up."""
     left = ai_left()
     if left is not None and left <= 0:
         raise AICapReached(f"Today's AI limit ({AI_LIMIT} requests) is used up. It resets tomorrow; "
@@ -1420,44 +1428,67 @@ with st.sidebar:
                 st.error(str(e))
 
 
-def gemini_client():
+def claude_client():
     left = ai_left()
     if left is not None and left <= 0:
         st.error(f"Today's AI limit ({AI_LIMIT} requests) is used up. It resets tomorrow; "
                  "the rest of the app still works without AI.")
         return None
     try:
-        return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+        key = st.secrets.get("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
+        if not key:
+            raise KeyError("ANTHROPIC_API_KEY")
+        return anthropic.Anthropic(api_key=key)
     except Exception:
-        st.error("Gemini key missing. Add GEMINI_API_KEY to .streamlit/secrets.toml.")
+        st.error("Anthropic API key missing. Add ANTHROPIC_API_KEY to your hosting secrets.")
         return None
 
 
 def is_quota_error(e):
-    s = str(e)
-    return "429" in s or "RESOURCE_EXHAUSTED" in s
+    s = str(e).lower()
+    return any(x in s for x in ("429", "rate_limit", "overloaded", "insufficient_quota"))
 
 
-def _gemini_json(client, name, data, prompt):
+def _claude_text(response):
+    return "\n".join(block.text for block in response.content if getattr(block, "type", None) == "text")
+
+
+def _claude_json(client, name, data, prompt):
     ai_spend()
     n = name.lower()
-    mime = "application/pdf" if n.endswith(".pdf") else ("image/png" if n.endswith(".png") else "image/jpeg")
-    r = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[types.Part.from_bytes(data=data, mime_type=mime), prompt],
-        config=types.GenerateContentConfig(response_mime_type="application/json"))
-    return json.loads(r.text)
+    if n.endswith(".pdf"):
+        source = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                                    "data": base64.b64encode(data).decode("ascii")}}
+    else:
+        mime = "image/png" if n.endswith(".png") else "image/jpeg"
+        source = {"type": "image", "source": {"type": "base64", "media_type": mime,
+                                                 "data": base64.b64encode(data).decode("ascii")}}
+    response = client.messages.create(
+        model=ANTHROPIC_MODEL, max_tokens=4000, temperature=0,
+        system="Extract electricity-bill data carefully. Return only valid JSON, with no markdown fences. Use null for unknown fields; never infer missing values.",
+        messages=[{"role": "user", "content": [source, {"type": "text", "text": prompt}]}],
+    )
+    raw = _claude_text(response).strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, flags=re.S)
+        if not match:
+            raise ValueError("Claude did not return valid JSON for this bill. Try a clearer PDF or image.")
+        return json.loads(match.group(0))
 
 
 # cached on the file contents, so the same bill never costs a second API call (_client is not hashed)
 @st.cache_data(show_spinner=False)
 def read_bill(_client, name, data, market="India"):
-    return _gemini_json(_client, name, data, MK.reader_prompt(market, READER_PROMPT))
+    return _claude_json(_client, name, data, MK.reader_prompt(market, READER_PROMPT))
 
 
 @st.cache_data(show_spinner=False)
 def read_history(_client, name, data, market="India"):
-    return _gemini_json(_client, name, data, MK.history_prompt(market, HISTORY_PROMPT))
+    return _claude_json(_client, name, data, MK.history_prompt(market, HISTORY_PROMPT))
 
 
 def show_audit(df):
@@ -1630,7 +1661,7 @@ def show_audit(df):
                    "logo": logo_file.getvalue() if logo_file is not None else None}
             summary = build_summary(res, ctx)
             if polish:
-                client = gemini_client()
+                client = claude_client()
                 if client:
                     try:
                         ai_spend()
@@ -1659,7 +1690,7 @@ def show_audit(df):
         st.caption("Regenerate after changing any numbers or settings above.")
 
     if st.button("Quick AI notes (on screen only)"):
-        client = gemini_client()
+        client = claude_client()
         if client:
             lines = [f"[{tag}] {text}" for tag, text in res["findings"]]
             prompt = ("You are an energy auditor for a small business. Using only the findings below, "
@@ -1675,46 +1706,81 @@ def show_audit(df):
             try:
                 ai_spend()
                 with st.spinner("Writing report..."):
-                    r = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-                st.write(r.text)
+                    r = client.messages.create(model=ANTHROPIC_MODEL, max_tokens=1200, temperature=0.2,
+                                               messages=[{"role": "user", "content": prompt}])
+                st.write(_claude_text(r))
             except Exception as e:
-                st.error("Gemini quota used up. Try again later." if is_quota_error(e) else f"AI notes failed: {e}")
+                st.error("Claude API limit used up. Try again later." if is_quota_error(e) else f"AI notes failed: {e}")
+
+
+def _anthropic_tool_schema(fn):
+    """Build Anthropic's JSON schema from the typed Python tool signature."""
+    props, required = {}, []
+    sig = inspect.signature(fn)
+    for name, param in sig.parameters.items():
+        ann = param.annotation
+        if ann in (int,): typ = "integer"
+        elif ann in (float,): typ = "number"
+        elif ann in (bool,): typ = "boolean"
+        else: typ = "string"
+        props[name] = {"type": typ}
+        if param.default is inspect.Parameter.empty:
+            required.append(name)
+    schema = {"type": "object", "properties": props}
+    if required: schema["required"] = required
+    return {"name": fn.__name__, "description": (inspect.getdoc(fn) or fn.__name__)[:1000],
+            "input_schema": schema}
 
 
 def render_chat():
-    """Chat tab. Code does every calculation (chat_assistant tools); Gemini only picks tools and explains."""
+    """Claude chooses read-only audit tools; Python performs all numerical calculations."""
     try:
         from chat_assistant import make_tools, get_system_prompt
     except Exception as e:
         st.error(f"The assistant could not load: {e}")
         return
-    st.caption("Ask about your bills, savings, alerts, carbon figures or the rules that apply in your market. Every number comes from the "
-               "audit; open the Audit tab once so it has your bills.")
+    st.caption("Ask about your bills, savings, alerts, carbon figures or the rules that apply in your market. Every number comes from the audit; open the Audit tab once so it has your bills.")
     log = st.session_state.setdefault("chat_log", [])
-    for role, text in log:
-        st.chat_message("user" if role == "user" else "assistant").write(text)
+    for role, message in log:
+        st.chat_message("user" if role == "user" else "assistant").write(message)
     q = st.chat_input("Ask a question")
-    if not q:
-        return
+    if not q: return
     st.chat_message("user").write(q)
-    client = gemini_client()
-    if client is None:
-        return
-    hist = [types.Content(role=("user" if r == "user" else "model"), parts=[types.Part(text=t)])
-            for r, t in log[-12:]]
+    client = claude_client()
+    if client is None: return
+    tools = make_tools(lambda: st.session_state.get("audit_res"), MKT["name"])
+    tool_map = {fn.__name__: fn for fn in tools}
+    api_tools = [_anthropic_tool_schema(fn) for fn in tools]
+    messages = []
+    for role, message in log[-12:]:
+        messages.append({"role": "assistant" if role == "assistant" else "user", "content": message})
+    messages.append({"role": "user", "content": q})
     try:
         ai_spend()
-        chat = client.chats.create(
-            model=GEMINI_MODEL, history=hist,
-            config=types.GenerateContentConfig(system_instruction=get_system_prompt(MKT["name"]), temperature=0.2,
-                                               tools=make_tools(lambda: st.session_state.get("audit_res"), MKT["name"])))
-        with st.spinner("Checking your audit..."):
-            answer = chat.send_message(q).text or "I could not produce an answer. Please rephrase the question."
+        with st.spinner("Claude is checking your audit..."):
+            for _ in range(6):
+                response = client.messages.create(
+                    model=ANTHROPIC_MODEL, max_tokens=1800, temperature=0.2,
+                    system=get_system_prompt(MKT["name"]), tools=api_tools, messages=messages)
+                messages.append({"role": "assistant", "content": response.content})
+                calls = [b for b in response.content if getattr(b, "type", None) == "tool_use"]
+                if not calls: break
+                results = []
+                for call in calls:
+                    fn = tool_map.get(call.name)
+                    if fn is None:
+                        result = {"error": "Tool is not available."}
+                    else:
+                        try: result = fn(**(call.input or {}))
+                        except Exception as tool_error: result = {"error": str(tool_error)}
+                    results.append({"type": "tool_result", "tool_use_id": call.id,
+                                    "content": json.dumps(result, ensure_ascii=False, default=str)})
+                messages.append({"role": "user", "content": results})
+            answer = _claude_text(response).strip() or "I could not produce an answer. Please rephrase the question."
     except AICapReached as e:
-        st.error(str(e))
-        return
+        st.error(str(e)); return
     except Exception as e:
-        st.error("The AI quota is used up. Try again later." if is_quota_error(e) else f"The assistant failed: {e}")
+        st.error("Claude API rate limit reached. Try again shortly." if is_quota_error(e) else f"The assistant failed: {e}")
         return
     log += [("user", q), ("assistant", answer)]
     st.chat_message("assistant").write(answer)
@@ -1724,8 +1790,8 @@ tab1, tab2, tab3 = st.tabs(["1. Read bills", "2. Audit", "3. Ask the assistant"]
 
 with tab1:
     st.caption(("Upload bill PDFs or photos. MSEDCL PDFs are read directly with no AI call; anything else "
-                "falls back to Gemini. " if MKT["has_msedcl"] else
-                "Upload bill PDFs or photos; they are read with AI using the rules for the selected market "
+                "falls back to Claude. " if MKT["has_msedcl"] else
+                "Upload bill PDFs or photos; they are read with Claude AI using the rules for the selected market "
                 "(change the market in the sidebar). ")
                + "You can also upload a CSV you already have. If a month appears twice, the rows are merged.")
     files = st.file_uploader("Bill photos or PDFs", type=["jpg", "jpeg", "png", "pdf"],
@@ -1757,9 +1823,9 @@ with tab1:
                                                "history_from_parser": True}))
                     continue
                 if quota_hit:
-                    st.error(f"Skipped {f.name}: the Gemini quota is used up.")
+                    st.error(f"Skipped {f.name}: the Claude API limit is used up.")
                     continue
-                client = client or gemini_client()
+                client = client or claude_client()
                 if client is None:
                     continue
                 try:
@@ -1767,7 +1833,7 @@ with tab1:
                 except Exception as e:
                     if is_quota_error(e):
                         quota_hit = True
-                        st.error(f"Gemini quota used up while reading {f.name}. Bills already read are kept; "
+                        st.error(f"Claude API limit used up while reading {f.name}. Bills already read are kept; "
                                  "try again after the delay shown in the error, or switch the model/enable billing.")
                     else:
                         st.error(f"Could not read {f.name}: {e}")
@@ -1778,7 +1844,7 @@ with tab1:
                 if latest[1].get("history"):
                     pass            # already read from the PDF text; no AI call needed
                 else:
-                    client = client or gemini_client()
+                    client = client or claude_client()
                 if latest[1].get("history"):
                     pass
                 elif client and latest[0] in blobs:
@@ -1786,7 +1852,7 @@ with tab1:
                         hist = read_history(client, latest[0], blobs[latest[0]], MKT["name"]).get("history") or []
                         latest[1]["history"] = hist
                     except Exception as e:
-                        st.error("History charts skipped: Gemini quota used up." if is_quota_error(e)
+                        st.error("History charts skipped: Claude API limit used up." if is_quota_error(e)
                                  else f"History charts could not be read: {e}")
         rows = rows_from_responses(responses, add_history, MKT["demand_unit"], MKT["name"])
         if rows:
